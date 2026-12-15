@@ -11,6 +11,7 @@
  * - helix, mobius, sphere (extensions)
  *
  * Driven by state.gravityPull, state.toroidalWeave, and targetState from neural/LLM layer.
+ * Living optimizations (STAGE-1407): reusable Vector3, angle wrap, radii clamp, finite guards, gravity-scaled lerp, phi weave, energy/freeze.
  */
 
 import * as THREE from 'three';
@@ -19,7 +20,6 @@ export type GeometryType = 'torus' | 'infinity' | 'hamiltonian' | 'triangular' |
 
 export interface TargetState {
   geometry: GeometryType;
-  // extensible for future LLM parameters
   scale?: number;
   twist?: number;
 }
@@ -27,15 +27,31 @@ export interface TargetState {
 export interface MorphState {
   gravityPull: number;
   toroidalWeave: number;
-  // other modulators from envState / sentiment
 }
 
 export interface MorphParticle {
-  mesh: THREE.Mesh | THREE.Points; // or InstancedMesh in full integration
+  mesh: THREE.Mesh | THREE.Points;
   idx: number;
   theta: number;
   phi: number;
-  material?: { uniforms: { uTime: { value: number }; uGravity: { value: number } } };
+  material?: { uniforms: Record<string, { value: number }> };
+  _kernelTarget?: THREE.Vector3;
+}
+
+function wrapAngle(angle: number): number {
+  const twoPi = Math.PI * 2;
+  const a = Number.isFinite(angle) ? angle : 0;
+  const wrapped = a % twoPi;
+  return wrapped < 0 ? wrapped + twoPi : wrapped;
+}
+
+function clampRadii(major: number, minor: number): { major: number; minor: number } {
+  const m = Number.isFinite(major) ? major : 10;
+  const n = Number.isFinite(minor) ? minor : 3;
+  return {
+    major: Math.min(96, Math.max(2, m)),
+    minor: Math.min(24, Math.max(0.25, n)),
+  };
 }
 
 export class GeometricMorphEngine {
@@ -60,25 +76,34 @@ export class GeometricMorphEngine {
 
   /**
    * Per-particle update. Call from animation loop.
-   * Enhanced with additional geometries and safer math.
+   * Enhanced with living optimizations: wraps, clamps, reusable target, energy.
    */
   updateParticle(p: MorphParticle, t: number) {
+    const pull = Number.isFinite(this.state.gravityPull) ? this.state.gravityPull : 1;
+    const weave = Number.isFinite(this.state.toroidalWeave) ? this.state.toroidalWeave : 1;
+    const energy = Math.min(4, Math.max(0.05, pull * (0.5 + weave * 0.5)));
+    if (energy < 0.12) return;
+
     if (p.material?.uniforms) {
-      p.material.uniforms.uTime.value = t;
-      p.material.uniforms.uGravity.value = this.state.gravityPull;
+      if (p.material.uniforms.uTime) p.material.uniforms.uTime.value = t;
+      if (p.material.uniforms.uGravity) p.material.uniforms.uGravity.value = pull;
+      if (p.material.uniforms.uWeave) p.material.uniforms.uWeave.value = weave;
+      if (p.material.uniforms.uPhi) p.material.uniforms.uPhi.value = p.phi;
+      if (p.material.uniforms.uEnergy) p.material.uniforms.uEnergy.value = energy;
     }
 
-    p.theta += (0.01 + p.idx * 0.002) * this.state.gravityPull;
-    // phi oscillation for weave
-    p.phi += 0.005 * this.state.toroidalWeave;
+    p.theta += (0.01 + p.idx * 0.002) * pull;
+    p.phi += 0.007 * weave;
+    p.theta = wrapAngle(p.theta);
+    p.phi = wrapAngle(p.phi);
 
     let x = 0, y = 0, z = 0;
-    const major = 10 + (p.idx * 2);
-    const minor = 3 + (this.state.toroidalWeave * 2);
+    const radii = clampRadii(10 + (p.idx * 2), 3 + (weave * 2));
+    const major = radii.major;
+    const minor = radii.minor;
 
     switch (this.targetState.geometry) {
       case 'infinity': {
-        // Lemniscate of Bernoulli
         const scale = major * 1.5;
         const denom = 1 + Math.pow(Math.sin(p.theta), 2);
         x = (scale * Math.cos(p.theta)) / denom;
@@ -88,7 +113,6 @@ export class GeometricMorphEngine {
       }
 
       case 'hamiltonian': {
-        // Parametric vertex traversal on spherical grid
         const hScale = major;
         x = hScale * Math.cos(p.theta * 3) * Math.cos(p.theta);
         z = hScale * Math.cos(p.theta * 3) * Math.sin(p.theta);
@@ -97,7 +121,6 @@ export class GeometricMorphEngine {
       }
 
       case 'triangular': {
-        // Modulo snapping toward tetrahedral / triangular lattice
         const tAngle = Math.floor(p.theta / (Math.PI * 2 / 3)) * (Math.PI * 2 / 3);
         x = major * Math.cos(tAngle) + minor * Math.cos(p.theta * 5);
         z = major * Math.sin(tAngle) + minor * Math.sin(p.theta * 5);
@@ -114,7 +137,6 @@ export class GeometricMorphEngine {
       }
 
       case 'mobius': {
-        // Simplified Möbius strip parametric
         const u = p.theta;
         const v = p.phi;
         const R = major;
@@ -134,7 +156,6 @@ export class GeometricMorphEngine {
 
       case 'torus':
       default: {
-        // Standard toroidal
         x = (major + minor * Math.cos(p.phi)) * Math.cos(p.theta);
         z = (major + minor * Math.cos(p.phi)) * Math.sin(p.theta);
         y = minor * Math.sin(p.phi) * Math.sin(t * 0.5 + p.idx);
@@ -142,10 +163,15 @@ export class GeometricMorphEngine {
       }
     }
 
-    // Smooth lerp to target position
-    const target = new THREE.Vector3(x, y, z);
+    if (!Number.isFinite(x)) x = 0;
+    if (!Number.isFinite(y)) y = 0;
+    if (!Number.isFinite(z)) z = 0;
+
+    if (!p._kernelTarget) p._kernelTarget = new THREE.Vector3();
+    p._kernelTarget.set(x, y, z);
+    const lerpAlpha = Math.min(0.12, Math.max(0.02, 0.05 * Math.max(0.4, pull)));
     if (p.mesh instanceof THREE.Mesh || p.mesh instanceof THREE.Points) {
-      p.mesh.position.lerp(target, 0.05);
+      p.mesh.position.lerp(p._kernelTarget, lerpAlpha);
     }
   }
 
