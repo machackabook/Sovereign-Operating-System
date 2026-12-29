@@ -8,15 +8,15 @@
  * - infinity (Lemniscate of Bernoulli)
  * - hamiltonian (spherical grid vertex traversal)
  * - triangular (tetrahedral lattice snapping)
- * - helix, mobius, sphere (extensions)
+ * - helix, mobius, sphere, trefoil (extensions)
  *
  * Driven by state.gravityPull, state.toroidalWeave, and targetState from neural/LLM layer.
- * Living optimizations (STAGE-1407): reusable Vector3, angle wrap, radii clamp, finite guards, gravity-scaled lerp, phi weave, energy/freeze.
+ * Living optimizations (STAGE-1407/1408): reusable Vector3, angle wrap, radii clamp, finite guards, gravity-scaled lerp, phi weave, energy/freeze, trefoil parametric.
  */
 
 import * as THREE from 'three';
 
-export type GeometryType = 'torus' | 'infinity' | 'hamiltonian' | 'triangular' | 'helix' | 'mobius' | 'sphere';
+export type GeometryType = 'torus' | 'infinity' | 'hamiltonian' | 'triangular' | 'helix' | 'mobius' | 'sphere' | 'trefoil';
 
 export interface TargetState {
   geometry: GeometryType;
@@ -154,6 +154,15 @@ export class GeometricMorphEngine {
         break;
       }
 
+      case 'trefoil': {
+        const s = major * 0.5;
+        const u = p.theta;
+        x = s * (Math.sin(u) + 2 * Math.sin(2 * u));
+        y = s * (Math.cos(u) - 2 * Math.cos(2 * u));
+        z = s * (-Math.sin(3 * u)) + minor * Math.sin(p.phi);
+        break;
+      }
+
       case 'torus':
       default: {
         x = (major + minor * Math.cos(p.phi)) * Math.cos(p.theta);
@@ -169,7 +178,7 @@ export class GeometricMorphEngine {
 
     if (!p._kernelTarget) p._kernelTarget = new THREE.Vector3();
     p._kernelTarget.set(x, y, z);
-    const lerpAlpha = Math.min(0.12, Math.max(0.02, 0.05 * Math.max(0.4, pull)));
+    const lerpAlpha = Math.min(0.15, Math.max(0.02, 0.05 * Math.max(0.4, pull)));
     if (p.mesh instanceof THREE.Mesh || p.mesh instanceof THREE.Points) {
       p.mesh.position.lerp(p._kernelTarget, lerpAlpha);
     }
